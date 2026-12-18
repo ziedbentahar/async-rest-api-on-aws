@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Doom-style Raycaster</title>
+<!--
+  Controls:
+    W/A/S/D     move and strafe
+    Arrows/mouse turn (mouse uses Pointer Lock)
+    Space/click fire
+    M           mute
+    R           restart (or click on the game over / win screen)
+  Self-contained: no external assets, scripts or network requests.
+-->
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:monospace}
+  #wrap{position:relative;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center}
+  canvas{image-rendering:pixelated;width:min(100vw,160vh);height:min(62.5vw,100vh);background:#000}
+  #overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    color:#e22;background:rgba(0,0,0,.65);text-align:center;cursor:pointer}
+  #overlay h1{font-size:56px;margin:0 0 12px;letter-spacing:4px}
+  #overlay p{color:#ddd;margin:4px}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="640" height="400"></canvas>
+  <div id="overlay"><h1 id="title">DOOM-STYLE</h1><p id="msg">Click to start</p>
+    <p>WASD move · Arrows/mouse turn · Space/click fire · M mute · R restart</p></div>
+</div>
+<script>
+"use strict";
+const W = 640, H = 400, FOV = Math.PI / 3, MAX_HP = 100, MAX_AMMO = 50;
+const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
+const overlay = document.getElementById("overlay"), titleEl = document.getElementById("title"), msgEl = document.getElementById("msg");
+const img = ctx.createImageData(W, H), buf = new Uint32Array(img.data.buffer);
+const zbuf = new Float32Array(W);
+
+// Level: # wall, . empty, P player, E enemy, h health, a ammo
+const LEVEL = [
+"################################",
+"#P.....#.........#.............#",
+"#......#....E....#......E......#",
+"#..h...#.........#.............#",
+"#......#####.#####......a......#",
+"#..............................#",
+"####.#####.........#####.#######",
+"#...........E......#...........#",
+"#..a...............#.....E.....#",
+"#...........#####..#...........#",
+"#...........#...#..#######.#####",
+"#######.#####...#..............#",
+"#.............E.#...h..........#",
+"#.....a.........#..............#",
+"#.......#########.......E......#",
+"#..h....#...................a..#",
+"#.......#......................#",
+"################################"];
+const MH = LEVEL.length, MW = LEVEL[0].length;
+let map, player, enemies, pickups, kills, state, shotT, flash, hurtT, bob, t0 = 0;
+
+function init() {
+  map = []; enemies = []; pickups = [];
+  for (let y = 0; y < MH; y++) { map.push([]);
+    for (let x = 0; x < MW; x++) { const c = LEVEL[y][x]; map[y].push(c === "#" ? 1 : 0);
+      if (c === "P") player = { x: x + .5, y: y + .5, a: 0, hp: MAX_HP, ammo: 20 };
+      if (c === "E") enemies.push({ x: x + .5, y: y + .5, hp: 3, state: "idle", cd: 0, hit: 0, dead: false, deathT: 0 });
+      if (c === "h" || c === "a") pickups.push({ x: x + .5, y: y + .5, type: c, taken: false });
+    } }
+  kills = 0; shotT = 0; flash = 0; hurtT = 0; bob = 0; state = "playing";
+}
+const solid = (x, y) => x < 0 || y < 0 || x >= MW || y >= MH || map[Math.floor(y)][Math.floor(x)] === 1;
+function tryMove(o, dx, dy, r) {
+  const ok = (x, y) => !(solid(x - r, y - r) || solid(x + r, y - r) || solid(x - r, y + r) || solid(x + r, y + r));
+  if (ok(o.x + dx, o.y)) o.x += dx;
+  if (ok(o.x, o.y + dy)) o.y += dy;
+}
+function los(ax, ay, bx, by) {
+  const d = Math.hypot(bx - ax, by - ay), n = Math.ceil(d / 0.1);
+  for (let i = 1; i < n; i++) { const f = i / n; if (solid(ax + (bx - ax) * f, ay + (by - ay) * f)) return false; }
+  return true;
+}
+// DDA ray; returns distance, side, wall hit x fraction
+function castRay(px, py, dx, dy) {
+  let mx = Math.floor(px), my = Math.floor(py);
+  const ddx = Math.abs(1 / (dx || 1e-9)), ddy = Math.abs(1 / (dy || 1e-9));
+  let sx, sy, sdx, sdy;
+  if (dx < 0) { sx = -1; sdx = (px - mx) * ddx; } else { sx = 1; sdx = (mx + 1 - px) * ddx; }
+  if (dy < 0) { sy = -1; sdy = (py - my) * ddy; } else { sy = 1; sdy = (my + 1 - py) * ddy; }
+  let side = 0;
+  for (let i = 0; i < 100; i++) {
+    if (sdx < sdy) { sdx += ddx; mx += sx; side = 0; } else { sdy += ddy; my += sy; side = 1; }
+    if (mx < 0 || my < 0 || mx >= MW || my >= MH || map[my][mx] === 1) break;
+  }
+  const dist = side === 0 ? sdx - ddx : sdy - ddy;
+  const hx = side === 0 ? py + dist * dy : px + dist * dx;
+  return { dist: Math.max(dist, 1e-4), side, u: hx - Math.floor(hx) };
+}
+
+// Input
+const keys = {};
+addEventListener("keydown", e => {
+  keys[e.code] = true; audioInit();
+  if (e.code === "Space") { e.preventDefault(); fire(); }
+  if (e.code === "KeyM") muted = !muted;
+  if (e.code === "KeyR") restart();
+  if (e.code.startsWith("Arrow")) e.preventDefault();
+});
+addEventListener("keyup", e => keys[e.code] = false);
+addEventListener("mousemove", e => { if (document.pointerLockElement === canvas && state === "playing") player.a += e.movementX * 0.0025; });
+canvas.addEventListener("mousedown", () => { audioInit(); if (state === "playing" && document.pointerLockElement === canvas) fire(); });
+overlay.addEventListener("click", () => {
+  audioInit();
+  if (state === "start") { state = "playing"; overlay.classList.add("hidden"); lock(); }
+  else if (state === "dead" || state === "won") restart();
+});
+function lock() { try { const p = canvas.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch (e) {} }
+function restart() { if (state === "start") return; init(); overlay.classList.add("hidden"); lock(); }
+
+// Audio
+let actx = null, muted = false;
+function audioInit() { if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} } if (actx && actx.state === "suspended") actx.resume(); }
+function tone(freq, dur, type, vol, slide, noise) {
+  if (!actx || muted) return;
+  const t = actx.currentTime, g = actx.createGain();
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  let s;
+  if (noise) {
+    const b = actx.createBuffer(1, Math.ceil(actx.sampleRate * dur), actx.sampleRate), d = b.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    s = actx.createBufferSource(); s.buffer = b;
+  } else { s = actx.createOscillator(); s.type = type; s.frequency.setValueAtTime(freq, t);
+    s.frequency.exponentialRampToValueAtTime(Math.max(20, freq + slide), t + dur); }
+  s.connect(g); g.connect(actx.destination); s.start(t); s.stop(t + dur);
+}
+const sfx = {
+  shot: () => { tone(0, .18, "", .4, 0, true); tone(160, .15, "square", .25, -120); },
+  hit: () => tone(300, .1, "sawtooth", .25, -200),
+  hurt: () => tone(120, .25, "sawtooth", .35, -70),
+  pickup: () => tone(500, .12, "sine", .25, 400),
+  click: () => tone(800, .03, "square", .1, -300)
+};
+
+// Weapon
+function fire() {
+  if (state !== "playing" || shotT > 0) return;
+  if (player.ammo <= 0) { sfx.click(); shotT = 0.3; return; }
+  player.ammo--; shotT = 0.4; flash = 0.08; sfx.shot();
+  let best = null, bd = 1e9;
+  for (const e of enemies) {
+    if (e.dead) continue;
+    const dx = e.x - player.x, dy = e.y - player.y, d = Math.hypot(dx, dy);
+    let da = Math.atan2(dy, dx) - player.a; da = Math.atan2(Math.sin(da), Math.cos(da));
+    if (Math.abs(Math.sin(da)) * d > 0.35 || Math.cos(da) <= 0) continue;
+    if (d < bd && los(player.x, player.y, e.x, e.y)) { bd = d; best = e; }
+  }
+  if (best) { best.hp--; best.hit = 0.15; best.state = "chase"; sfx.hit();
+    if (best.hp <= 0) { best.dead = true; best.deathT = 0; kills++;
+      if (kills === enemies.length) win(); } }
+}
+function win() { state = "won"; document.exitPointerLock && document.exitPointerLock();
+  titleEl.textContent = "YOU WIN"; titleEl.style.color = "#2e2"; msgEl.textContent = "Click or press R to restart"; overlay.classList.remove("hidden"); }
+function die() { state = "dead"; document.exitPointerLock && document.exitPointerLock();
+  titleEl.textContent = "GAME OVER"; titleEl.style.color = "#e22"; msgEl.textContent = "Click or press R to restart"; overlay.classList.remove("hidden"); }
+
+function update(dt) {
+  if (state !== "playing") return;
+  const p = player, sp = 3.2 * dt;
+  if (keys.ArrowLeft) p.a -= 2.4 * dt;
+  if (keys.ArrowRight) p.a += 2.4 * dt;
+  let fx = 0, fy = 0;
+  if (keys.KeyW) fy += 1; if (keys.KeyS) fy -= 1;
+  if (keys.KeyD) fx += 1; if (keys.KeyA) fx -= 1;
+  if (fx || fy) {
+    const l = Math.hypot(fx, fy), c = Math.cos(p.a), s = Math.sin(p.a);
+    tryMove(p, ((c * fy - s * fx) / l) * sp, ((s * fy + c * fx) / l) * sp, 0.2);
+    bob += dt * 9;
+  }
+  shotT = Math.max(0, shotT - dt); flash = Math.max(0, flash - dt); hurtT = Math.max(0, hurtT - dt);
+  for (const k of pickups) {
+    if (k.taken || Math.hypot(k.x - p.x, k.y - p.y) > 0.5) continue;
+    if (k.type === "h" && p.hp < MAX_HP) { p.hp = Math.min(MAX_HP, p.hp + 25); k.taken = true; sfx.pickup(); }
+    else if (k.type === "a" && p.ammo < MAX_AMMO) { p.ammo = Math.min(MAX_AMMO, p.ammo + 10); k.taken = true; sfx.pickup(); }
+  }
+  for (const e of enemies) {
+    if (e.dead) { e.deathT += dt; continue; }
+    e.hit = Math.max(0, e.hit - dt); e.cd = Math.max(0, e.cd - dt);
+    const d = Math.hypot(p.x - e.x, p.y - e.y), see = d < 14 && los(e.x, e.y, p.x, p.y);
+    if (e.state === "idle") { if (see || (d < 4 && shotT > 0.3)) e.state = "chase"; continue; }
+    if (d > 1.1) { const m = 1.4 * dt; tryMove(e, (p.x - e.x) / d * m, (p.y - e.y) / d * m, 0.25); }
+    else if (e.cd <= 0 && see) { e.cd = 1; p.hp -= 8; hurtT = 0.25; sfx.hurt(); if (p.hp <= 0) { p.hp = 0; die(); return; } }
+  }
+}
+
+// Rendering
+const rgb = (r, g, b) => (255 << 24) | (b << 16) | (g << 8) | r;
+function render() {
+  const p = player, half = H / 2;
+  for (let y = 0; y < H; y++) {
+    const f = Math.abs(y - half) / half, col = y < half
+      ? rgb(40 + 30 * (1 - f) | 0, 40 + 30 * (1 - f) | 0, 60 + 30 * (1 - f) | 0)
+      : rgb(50 * (1 - f) + 30 | 0, 40 * (1 - f) + 30 | 0, 30 * (1 - f) + 20 | 0);
+    buf.fill(col, y * W, (y + 1) * W);
+  }
+  const plane = Math.tan(FOV / 2);
+  for (let x = 0; x < W; x++) {
+    const cam = 2 * x / W - 1, ra = p.a + Math.atan(cam * plane);
+    const r = castRay(p.x, p.y, Math.cos(ra), Math.sin(ra));
+    const dist = r.dist * Math.cos(ra - p.a);
+    zbuf[x] = dist;
+    const h = Math.min(H * 4, H / dist), top = Math.floor(half - h / 2), bot = Math.floor(half + h / 2);
+    const shade = Math.max(0.12, 1 - dist / 14) * (r.side ? 0.7 : 1);
+    for (let y = Math.max(0, top); y < Math.min(H, bot); y++) {
+      const v = (y - top) / h, brick = ((Math.floor(v * 8) + (Math.floor(r.u * 4) & 1)) & 1) ? 1 : 0.85;
+      const mortar = (v * 8 % 1 < 0.06 || r.u * 4 % 1 < 0.03) ? 0.6 : 1;
+      const k = shade * brick * mortar;
+      buf[y * W + x] = rgb(150 * k | 0, 70 * k | 0, 55 * k | 0);
+    }
+  }
+  // sprites
+  const list = [];
+  for (const e of enemies) list.push({ o: e, kind: "e" });
+  for (const k of pickups) if (!k.taken) list.push({ o: k, kind: k.type });
+  for (const s of list) s.d = Math.hypot(s.o.x - p.x, s.o.y - p.y);
+  list.sort((a, b) => b.d - a.d);
+  for (const s of list) {
+    const dx = s.o.x - p.x, dy = s.o.y - p.y;
+    let da = Math.atan2(dy, dx) - p.a; da = Math.atan2(Math.sin(da), Math.cos(da));
+    const cd = s.d * Math.cos(da);
+    if (cd < 0.2 || Math.abs(da) > FOV) continue;
+    const sx = (W / 2) * (1 + Math.tan(da) / plane), full = H / cd;
+    const size = s.kind === "e" ? full : full * 0.35;
+    const yoff = s.kind === "e" ? 0 : full * 0.25;
+    const x0 = Math.floor(sx - size / 2), y0 = Math.floor(H / 2 - size / 2 + yoff);
+    const dead = s.kind === "e" && s.o.dead;
+    for (let cx = Math.max(0, x0); cx < Math.min(W, x0 + size); cx++) {
+      if (zbuf[cx] < cd) continue;
+      const u = (cx - x0) / size;
+      for (let cy = Math.max(0, y0); cy < Math.min(H, y0 + size); cy++) {
+        const v = (cy - y0) / size;
+        let c = s.kind === "e" ? enemyPx(u, v, s.o, dead) : pickupPx(u, v, s.kind);
+        if (c === 0) continue;
+        const f = Math.max(0.25, 1 - cd / 14);
+        let r = (c & 255) * f, g = ((c >> 8) & 255) * f, b = ((c >> 16) & 255) * f;
+        buf[cy * W + cx] = rgb(r | 0, g | 0, b | 0);
+      }
+    }
+  }
+  // hurt tint
+  if (hurtT > 0) for (let i = 0; i < buf.length; i++) { const c = buf[i]; buf[i] = rgb(Math.min(255, (c & 255) + 80), (c >> 8) & 255, (c >> 16) & 255); }
+  ctx.putImageData(img, 0, 0);
+  drawWeapon(); drawHUD();
+}
+// returns packed 0xAABBGGRR color or 0 for transparent
+function enemyPx(u, v, e, dead) {
+  if (dead) { // corpse: flat pile at the bottom
+    if (v > 0.8 && v < 0.95 && u > 0.2 && u < 0.8) return rgb(110, 20, 20);
+    return 0;
+  }
+  const hit = e.hit > 0, body = hit ? rgb(255, 255, 255) : rgb(120, 70, 40), skin = hit ? rgb(255, 255, 255) : rgb(190, 130, 90);
+  const cx = Math.abs(u - 0.5);
+  if (v > 0.1 && v < 0.3 && cx < 0.12) { // head
+    if (v > 0.16 && v < 0.21 && cx > 0.03 && cx < 0.09) return rgb(255, 40, 20); // eyes
+    return skin;
+  }
+  if (v >= 0.3 && v < 0.65 && cx < 0.2) return body; // torso
+  if (v >= 0.3 && v < 0.6 && cx >= 0.2 && cx < 0.28) return skin; // arms
+  if (v >= 0.65 && v < 0.95 && cx > 0.03 && cx < 0.16) return rgb(60, 50, 90); // legs
+  return 0;
+}
+function pickupPx(u, v, t) {
+  const cx = Math.abs(u - 0.5), cy = Math.abs(v - 0.5);
+  if (cx > 0.4 || cy > 0.4) return 0;
+  if (t === "h") return (cx < 0.12 || cy < 0.12) ? rgb(230, 30, 30) : rgb(235, 235, 235);
+  return cy < 0.3 && cx < 0.35 ? ((cx < 0.04) ? rgb(220, 200, 60) : rgb(70, 110, 60)) : 0;
+}
+function drawWeapon() {
+  const s = W / 640, bx = W / 2 + Math.sin(bob) * 8, by = H + Math.abs(Math.cos(bob)) * 6 + (shotT > 0.3 ? 14 * (shotT - 0.3) / 0.1 : 0);
+  if (flash > 0) { ctx.fillStyle = "#ffd24a"; ctx.beginPath(); ctx.arc(bx, by - 150, 28 * s, 0, 7); ctx.fill();
+    ctx.fillStyle = "#fff6c0"; ctx.beginPath(); ctx.arc(bx, by - 150, 14 * s, 0, 7); ctx.fill(); }
+  ctx.fillStyle = "#555"; ctx.fillRect(bx - 12, by - 150, 24, 90);
+  ctx.fillStyle = "#333"; ctx.fillRect(bx - 6, by - 150, 12, 90);
+  ctx.fillStyle = "#7a4a2a"; ctx.fillRect(bx - 22, by - 70, 44, 70);
+  ctx.fillStyle = "#c99a70"; ctx.fillRect(bx - 16, by - 50, 32, 50);
+}
+function drawHUD() {
+  ctx.fillStyle = "#fff"; ctx.fillRect(W / 2 - 8, H / 2 - 1, 6, 2); ctx.fillRect(W / 2 + 2, H / 2 - 1, 6, 2);
+  ctx.fillRect(W / 2 - 1, H / 2 - 8, 2, 6); ctx.fillRect(W / 2 - 1, H / 2 + 2, 2, 6);
+  ctx.fillStyle = "rgba(0,0,0,.6)"; ctx.fillRect(0, H - 30, W, 30);
+  ctx.font = "bold 20px monospace"; ctx.textBaseline = "middle";
+  ctx.fillStyle = player.hp > 30 ? "#4f4" : "#f44"; ctx.fillText("HEALTH " + player.hp, 12, H - 15);
+  ctx.fillStyle = "#fd4"; ctx.fillText("AMMO " + player.ammo, 230, H - 15);
+  ctx.fillStyle = "#fff"; ctx.fillText("KILLS " + kills + "/" + enemies.length, 430, H - 15);
+}
+
+let last = 0;
+function loop(ts) {
+  const dt = Math.min(0.05, (ts - last) / 1000 || 0); last = ts;
+  update(dt); render();
+  requestAnimationFrame(loop);
+}
+init(); state = "start";
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
